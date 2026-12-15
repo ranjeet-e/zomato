@@ -1,0 +1,10 @@
+[
+  {"domain": "near", "question": "Do you deliver late-night biryani orders to London?"},
+  {"domain": "near", "question": "Can I tip my delivery rider in Bitcoin or cryptocurrency?"},
+  {"domain": "near", "question": "How do I apply to become a cloud kitchen franchise partner?"},
+  {"domain": "near", "question": "Does the Gold membership include free movie tickets?"},
+  {"domain": "far", "question": "What is the capital city of France?"},
+  {"domain": "far", "question": "Who won the 2011 Cricket World Cup final?"},
+  {"domain": "far", "question": "Can you write a Python script to sort a binary tree?"},
+  {"domain": "far", "question": "What is the boiling point of liquid nitrogen in Kelvin?"}
+]
