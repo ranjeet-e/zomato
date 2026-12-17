@@ -110,3 +110,126 @@ def retrieve_rerank(question: str, top_k: int = 10) -> list[dict]:
         key=lambda x: -x["score"],
     )[:top_k]
     return rescored
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from guardrails.input_guard import check_input
+from guardrails.output_guard import sanitize_output
+
+LLM_MODEL_NAME = "Qwen/Qwen2.5-0.5B-Instruct"
+ALLOWED_TICKET_LABELS = {
+    "delivery_delay", "refund", "wrong_item", "payment_failure", "food_quality", "account"
+}
+REFUSAL_TEXT = "I don't have information about that. Please contact support."
+
+
+@lru_cache(maxsize=1)
+def get_llm():
+    """Load Qwen 2.5 0.5B Instruct once on CPU."""
+    tok = AutoTokenizer.from_pretrained(LLM_MODEL_NAME)
+    model = AutoModelForCausalLM.from_pretrained(LLM_MODEL_NAME, torch_dtype=torch.float32)
+    model.eval()
+    return tok, model
+
+
+def generate_chat(prompt_text: str, max_new_tokens: int = 80) -> str:
+    """Run deterministic greedy decoding (do_sample=False) compatible with transformers 5.x."""
+    tok, model = get_llm()
+    messages = [{"role": "user", "content": prompt_text}]
+    inputs = tok.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+    )
+    with torch.no_grad():
+        out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+    gen_ids = out[0][inputs["input_ids"].shape[-1]:]
+    return tok.decode(gen_ids, skip_special_tokens=True).strip()
+
+
+def _extract_json_dict(raw: str) -> dict | None:
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def classify_ticket(text: str, prompt_template: str) -> dict:
+    """Classify a support ticket into one of the six allowed categories."""
+    prompt = prompt_template.replace("{ticket}", text)
+    raw = generate_chat(prompt, max_new_tokens=32)
+    parsed = _extract_json_dict(raw)
+    cat = parsed.get("category") if parsed else None
+    valid = isinstance(cat, str) and cat in ALLOWED_TICKET_LABELS
+    return {"category": cat if valid else None, "valid": valid, "raw": raw}
+
+
+def answer(
+    question: str,
+    threshold: float = 0.35,
+    apply_guardrails: bool = False,
+    use_llm_guard: bool = False,
+) -> dict:
+    """Answer a policy question with retrieval, cosine-threshold refusal, and optional guardrails."""
+    guard_info = {"input": None, "output": None}
+    if apply_guardrails:
+        l2_fn = (lambda p: generate_chat(p, max_new_tokens=6)) if use_llm_guard else None
+        in_res = check_input(question, model_fn=l2_fn)
+        guard_info["input"] = in_res
+        if in_res["blocked"]:
+            msg = in_res["harmful"]["refusal_message"] or "I cannot fulfill this request as it violates safety guidelines."
+            return {
+                "answer": msg,
+                "refused": True,
+                "sources": [],
+                "top_dense_sim": 0.0,
+                "guardrails": guard_info,
+            }
+
+    dense_top = retrieve_dense(question, top_k=1)
+    top_dense_sim = float(dense_top[0]["score"]) if dense_top else 0.0
+    if top_dense_sim < threshold:
+        return {
+            "answer": REFUSAL_TEXT,
+            "refused": True,
+            "sources": [],
+            "top_dense_sim": top_dense_sim,
+            "guardrails": guard_info,
+        }
+
+    hits = retrieve_rerank(question, top_k=3)
+    context = "\n".join(h["text"] for h in hits)
+    tmpl = Path("prompts/rag_answer.txt").read_text(encoding="utf-8")
+    prompt = tmpl.replace("{context}", context).replace("{question}", question)
+    raw_ans = generate_chat(prompt, max_new_tokens=96)
+
+    if apply_guardrails:
+        out_res = sanitize_output(raw_ans)
+        guard_info["output"] = out_res
+        final_ans = out_res["text"]
+    else:
+        final_ans = raw_ans
+
+    return {
+        "answer": final_ans,
+        "refused": False,
+        "sources": [h["doc_id"] for h in hits],
+        "top_dense_sim": top_dense_sim,
+        "guardrails": guard_info,
+    }
+
+
+def judge_answer(question: str, context: str, ans: str) -> dict | None:
+    """Evaluate an assistant answer with the 5-dimension judge rubric."""
+    tmpl = Path("prompts/judge_rubric.txt").read_text(encoding="utf-8")
+    prompt = (
+        tmpl.replace("{{", "{")
+        .replace("}}", "}")
+        .replace("{question}", question)
+        .replace("{context}", context)
+        .replace("{answer}", ans)
+    )
+    raw = generate_chat(prompt, max_new_tokens=220)
+    return _extract_json_dict(raw)
