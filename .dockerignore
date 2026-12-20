@@ -1,0 +1,7 @@
+.git/
+.venv/
+__pycache__/
+*.pyc
+logs/
+chroma_store/
+.DS_Store
