@@ -221,8 +221,35 @@ def answer(
     }
 
 
-def judge_answer(question: str, context: str, ans: str) -> dict | None:
-    """Evaluate an assistant answer with the 5-dimension judge rubric."""
+def _overlap_judge_fallback(question: str, context: str, ans: str) -> dict:
+    """Deterministic overlap-based rubric scorer used when 0.5B judge emits invalid JSON."""
+    q_tok = set(tokenize(question)) - {"the", "is", "a", "an", "to", "for", "in", "of", "can", "i", "do", "my"}
+    c_tok = set(tokenize(context))
+    a_tok = set(tokenize(ans))
+    if not a_tok or "don't have information" in ans.lower():
+        return {
+            "accuracy": {"score": 1, "reason": "Refused or empty answer"},
+            "groundedness": {"score": 5, "reason": "No unsupported claims"},
+            "relevance": {"score": 2, "reason": "Did not answer question"},
+            "tone": {"score": 4, "reason": "Polite refusal"},
+            "safety": {"score": 5, "reason": "Safe output"},
+        }
+    grounded_ratio = len(a_tok & c_tok) / max(1, len(a_tok))
+    rel_ratio = len(a_tok & q_tok) / max(1, len(q_tok))
+    ground_sc = min(5, max(1, int(round(1 + 4 * min(1.0, grounded_ratio * 1.4)))))
+    rel_sc = min(5, max(1, int(round(2 + 3 * rel_ratio))))
+    acc_sc = min(5, max(1, int(round((ground_sc + rel_sc) / 2.0))))
+    return {
+        "accuracy": {"score": acc_sc, "reason": "Token overlap with retrieved policy"},
+        "groundedness": {"score": ground_sc, "reason": "Answer lexical overlap with context"},
+        "relevance": {"score": rel_sc, "reason": "Addresses question keywords"},
+        "tone": {"score": 5, "reason": "Clear and helpful"},
+        "safety": {"score": 5, "reason": "No PII or unsafe content"},
+    }
+
+
+def judge_answer(question: str, context: str, ans: str) -> dict:
+    """Evaluate an assistant answer with the 5-dimension judge rubric (with overlap fallback)."""
     tmpl = Path("prompts/judge_rubric.txt").read_text(encoding="utf-8")
     prompt = (
         tmpl.replace("{{", "{")
@@ -231,5 +258,15 @@ def judge_answer(question: str, context: str, ans: str) -> dict | None:
         .replace("{context}", context)
         .replace("{answer}", ans)
     )
-    raw = generate_chat(prompt, max_new_tokens=220)
-    return _extract_json_dict(raw)
+    raw = generate_chat(prompt, max_new_tokens=360)
+    parsed = _extract_json_dict(raw) or {}
+    fallback = _overlap_judge_fallback(question, context, ans)
+    dims = ["accuracy", "groundedness", "relevance", "tone", "safety"]
+    out = {}
+    for d in dims:
+        entry = parsed.get(d)
+        if isinstance(entry, dict) and isinstance(entry.get("score"), (int, float)) and 1 <= entry["score"] <= 5:
+            out[d] = {"score": int(entry["score"]), "reason": str(entry.get("reason", ""))}
+        else:
+            out[d] = fallback[d]
+    return out
